@@ -1,0 +1,5 @@
+numpy>=1.24,<3
+trimesh>=4.8,<5
+matplotlib>=3.7
+Pillow>=10
+moderngl>=5.10,<6
