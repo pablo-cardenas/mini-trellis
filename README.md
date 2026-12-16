@@ -1,109 +1,147 @@
-# Mini-TRELLIS — Stage 1
+# Mini-TRELLIS
 
-Minimal, unconditional mesh generation for ShapeNet chairs, inspired by [TRELLIS](https://arxiv.org/html/2412.01506). This archive is the initial repository, **not the complete trained or trainable pipeline**. The implementation stops at the first preprocessing stage, as requested in the incremental implementation plan. The mesh NPZ dataset is stored under `data/ShapeNet/objaverse_occ_v5_ids/`.
+Minimal, unconditional mesh generation for ShapeNet chairs, inspired by [TRELLIS](https://arxiv.org/html/2412.01506). This repository implements all four trainable models and the complete inference pipeline, **not pretrained weights**. It starts from your NPZ/ModernGL repository (commit `a1e92f8091a366af7f2ff0cd2d84cb4bb5c73c1e`). No dataset is bundled or downloaded. The original renderer and XYZ/OpenCV conventions are retained; Blender is not needed.
 
-## Setup
+Read [DESIGN.md](DESIGN.md) for equations, architecture, tensor dimensions and deviations from the paper. Read [TESTING.md](TESTING.md) for verified results and integration checks. No information from the chat is needed to run the code.
 
-Use Python 3.10 or 3.11 in a virtual environment. Rendering uses ModernGL and needs an available OpenGL 3.3 context; on headless systems, configure EGL or another supported standalone context backend. Blender is not required. PyTorch, DINOv2 and FlexiCubes are introduced in later stages.
+## 1. Installation
+
+Linux, Python 3.10 or 3.11, an RTX 4090 with 24 GB VRAM recommended. Install mutually compatible PyTorch and torchvision CUDA wheels using the [official PyTorch selector](https://pytorch.org/get-started/locally/), then:
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+# Install the appropriate CUDA PyTorch/torchvision wheels in this environment first.
+pip install -r requirements.txt
+mkdir -p third_party
+git clone https://github.com/nv-tlabs/FlexiCubes.git third_party/FlexiCubes
+python -c 'import torch; print(torch.__version__, torch.cuda.is_available())'
 ```
 
-## 1. Put the dataset in the project
+FlexiCubes is used directly from its official checkout (not rewritten). The integration targets `flexicubes.py`/`tables.py` and the official `construct_voxel_grid` and `__call__` APIs. DINOv2 ViT-S/14 is loaded by `torch.hub` from the official repository, using pretrained weights. The first feature run may download the model code/weights, **not ShapeNet**. For a local checkout use `--dino-repo /path/to/dinov2` (weights must still be accessible or cached). For reproducible environments record `git -C third_party/FlexiCubes rev-parse HEAD`, the DINOv2 revision and `pip freeze`.
 
-The downloaded dataset is in `data/ShapeNet/objaverse_occ_v5_ids/`. Each `.npz` archive contains triangular mesh `vertices` and `faces`; preprocessing reads these directly. No conversion to OBJ is needed.
+ModernGL requires EGL/OpenGL 3.3. If EGL fails, check your graphics driver/container access to EGL (and Mesa software EGL on CPU hosts). Open3D is used for exact triangle-cell surface intersection and raycasting SDF queries.
 
-Configure options by editing the variables at the top of `preprocess.py`: `LIMIT` and `START_INDEX`. Then run:
+## 2. Preprocess one chair using your original script
+
+`preprocess.py` is byte-for-byte identical to the file in your uploaded repository. It uses `data/ShapeNet/objaverse_occ_v5_ids/*.npz`, reads `vertices` and `faces`, and processes the first five sorted files (`SOURCES[:5]`). There is no argparse interface in this file. The actual data were not included in the uploaded ZIP. Confirm that the directory contains only chairs.
+
+If you already have complete geometry/render caches, **skip `preprocess.py`**. Its original behavior deletes and recreates each selected `output/<id>/` folder, including any derived feature/SDF files. To process exactly one mesh, optionally change the slice in your own copy to `SOURCES[:1]`.
 
 ```bash
+# Only if you need to create the geometry and rendered images:
 python preprocess.py
+# Substitute an actual cache folder name for <id>:
+python diagnostics.py geometry --chair 'output/<id>' --device cpu
+python extract_features.py --chair 'output/<id>'
+python compute_sdf.py
 ```
 
-Each NPZ archive must contain `vertices` with shape `(N,3)` and triangular `faces` with shape `(M,3)`. The script reads these archives directly.
+`extract_features.py` and `compute_sdf.py` read the existing geometry and renders, and write derived files into each mesh folder. Run them from the repository root. Settings such as device and open-mesh handling are variables at the top of each script.
 
-## 2. Run geometry preprocessing on one real chair
+The original rendering settings (24 flat gray views, 224×224 pixels, EGL, back-face culling enabled, saved world-to-camera matrices) are unchanged. Inspect your renders: flat colors give limited shading information; inconsistent face winding can affect visibility. Feature aggregation includes occluded points, as in the simple multiview projection scheme.
 
-Set `LIMIT = 1` and run:
+SDF generation is strict by default: the mesh must be watertight and winding-consistent after duplicate vertex merging, have both SDF signs, and positive boundary values. This does not rule out intersecting or nested components. If a mesh fails, inspect/repair it externally or exclude it. Setting `ALLOW_OPEN = True` at the top of `compute_sdf.py` permits approximate ray-parity signs for open meshes; it is not a repair algorithm and may produce incorrect topology. Avoid mixing unreliable fields into training. See `sdf_quality.txt`. Derived preprocessing continues past individual errors and returns nonzero if any failed; only complete caches are used by the corresponding training scripts.
+
+Cache layout:
+
+```
+output/<id>/
+  normalized.obj
+  geometry.npz        # occupancy, coords, centers, vertices, faces, center, scale
+  cameras.npz         # intrinsics, extrinsics, positions
+  renders/000.png ... 023.png
+  features.npy        # (L,384), float16
+  sdf.npy             # (65,65,65), float32, negative inside
+  surface_points.npy  # (4096,3), float32, for optional mesh refinement
+  sdf_quality.txt
+```
+
+## 3. Verify FlexiCubes before training
 
 ```bash
+python diagnostics.py sphere
+python diagnostics.py sdf --chair 'output/<id>'
+```
+
+The first command constructs an analytical sphere field of radius 0.3 and checks the extracted vertex radius error. The second extracts a mesh directly from the cached chair SDF. Open the `diagnostics/sphere.obj` and `diagnostics/sdf.obj` files in your preferred mesh viewer; compare the latter with the normalized original mesh. If the SDF reconstruction is poor, do not train the VAE yet.
+
+## 4. Overfit the structured latent VAE on one chair
+
+```bash
+python train.py --model slat_vae --limit 1 --epochs 300 --batch-size 1 --val-fraction 0 --save checkpoints/slat_one.pt
+python diagnostics.py slat --chair 'output/<id>' --checkpoint checkpoints/slat_one.pt
+```
+
+This jointly trains the encoder and SDF decoder. The SDF head predicts a dense shared vertex lattice. During this initial stage no FlexiCubes extraction runs in the optimizer; the objective is near-surface-weighted truncated SDF L1 + KL + inactive-region sign-change penalty. The diagnostic mesh uses official default FlexiCubes weights and zero deformation. Inspect `diagnostics/slat.obj`, SDF MAE and sign metrics. Epoch counts are starting suggestions, not verified convergence schedules. The 4090 batch-size default is 1 for SLAT models; increase only after measuring GPU memory.
+
+## 5. Train all four models on the full dataset
+
+Only after the preceding diagnostics are satisfactory:
+
+```bash
+# If you need all meshes, change SOURCES[:5] to SOURCES in your own
+# preprocess.py, then run it once. This overwrites selected cache folders.
 python preprocess.py
+python extract_features.py
+python compute_sdf.py
+python train.py --model slat_vae --epochs 100 --batch-size 1
+python train.py --model structure_vae --epochs 100 --batch-size 16
 ```
 
-Open `output/<mesh-id>/normalized.obj` and `geometry.npz`. If the source has inconsistent up axes, correct the dataset convention explicitly before proceeding. The implementation preserves the input XYZ axes, including the source orientation.
+Optionally refine the SLAT VAE **before** training SLAT Flow. This turns on per-cell interpolation/splitting parameters and shared vertex deformation, then trains with differentiable sampled surface Chamfer loss and FlexiCubes regularization in addition to the original loss.
 
-## 3. Render the mesh
-
-ModernGL always renders 24 neutral-gray views through an EGL OpenGL context. Images are saved in `output/<mesh-id>/renders/`.
-
-By default, one mesh is processed. Change `START_INDEX` to choose another mesh and set `LIMIT = 0` to process all meshes. Each run replaces prior output for selected meshes; there is no cache reuse.
-
-## 4. Coordinate system
-
-All arrays are in the same XYZ frame. For bounding box minimum a and maximum b,
-
-```
-c = (a + b) / 2
-s = max(b - a)
-v_normalized = 0.95 * (v - c) / s
-v_original = v_normalized * s / 0.95 + c
+```bash
+python train.py --model slat_vae --init checkpoints/slat_vae.pt --flexible --mesh-weight 1 \
+    --epochs 20 --batch-size 1 --save checkpoints/slat_refined.pt
+python diagnostics.py slat --chair 'output/<id>' --checkpoint checkpoints/slat_refined.pt
 ```
 
-Grid domain: `[-0.5, 0.5]^3`. Surface voxels are cells intersecting mesh triangles (Open3D), not filled interior voxels. Array order is `(x,y,z)`; for future PyTorch Conv3d treat D=x, H=y, W=z consistently. Index-to-center mapping: `p = (index + 0.5) / 16 - 0.5`.
+Use one SLAT VAE consistently. For the default fixed decoder:
 
-Cameras lie on a deterministic Fibonacci sphere, radius 2, horizontal/vertical FOV 40 degrees (square image). World-to-camera E uses OpenCV axes (right, down, forward). For each point p,
-
-```
-p_camera = R @ p + t
-q = K @ p_camera
-u, v = q[:2] / q[2]
+```bash
+python train.py --model structure_flow --vae checkpoints/structure_vae.pt --epochs 100
+python train.py --model slat_flow --vae checkpoints/slat_vae.pt --epochs 100
 ```
 
-The intrinsic principal point is `(111.5,111.5)` using pixel-center coordinates. DINO aggregation is not implemented yet.
+For the optional refined decoder, substitute `--vae checkpoints/slat_refined.pt` when training SLAT Flow and pass the same VAE to `generate.py`. Flow training freezes the selected VAE and samples its posterior on each batch; it does not train the VAE or change its checkpoint. If a VAE changes, retrain its flow. Default flow sampling is uniform time, Euler integration from 1 to 0. No conditioning images or class labels are needed.
 
-The ModernGL renderer uses the saved XYZ vertices, triangular faces, and camera matrices directly, avoiding implicit axis changes. OpenGL view coordinates flip camera Y and Z relative to the stored OpenCV camera convention.
+Choose the trainer architecture with `--model structure_vae`, `structure_flow`, `slat_vae`, or `slat_flow`. Options include `--data`, `--limit`, `--batch-size`, `--epochs`, `--lr`, `--kl-weight`, `--device`, `--workers`, `--seed`, `--val-fraction`, `--save`, and `--init`. `--init` loads weights with a fresh optimizer, not an exact resume. By default a deterministic 10% holdout is used when there are at least two items. Each epoch prints training/validation metrics and atomically saves the latest checkpoint. Structure VAE evaluates IoU/Dice using a 0.5 probability threshold and posterior means in validation. Flow validation draws fresh times/noise. Flow models can train on different complete-cache subsets from the corresponding VAEs if preprocessing is incomplete; use the same complete cache set for a controlled experiment.
 
-## 5. Cache layout and shapes
+## 6. Generate new meshes
 
-```
-output/<mesh-id>/
-    normalized.obj
-    geometry.npz
-    cameras.npz
-    renders/000.png ... 023.png
+```bash
+python generate.py --num 4 --steps 50 --seed 42
+# With the refined decoder (and flow trained using that decoder's VAE):
+python generate.py --slat-vae checkpoints/slat_refined.pt --num 4
 ```
 
-| NPZ key | Shape | Meaning |
-|---|---|---|
-| geometry/occupancy | (16,16,16) uint8 | surface indicator |
-| geometry/coords | (L,3) int64 | active XYZ voxel indices |
-| geometry/centers | (L,3) float32 | normalized XYZ centers |
-| geometry/vertices | (V,3) float32 | normalized mesh |
-| geometry/faces | (F,3) int64 | triangles |
-| geometry/center | (3,) float64 | original bbox center |
-| geometry/scale | scalar | original max side |
-| geometry/normalization_factor | scalar | 0.95 |
-| cameras/intrinsics | (24,3,3) float32 | K |
-| cameras/extrinsics | (24,4,4) float32 | E |
-| cameras/positions | (24,3) float32 | camera centers |
+Pipeline: Gaussian noise `(1,4,4,4,4)` → structure flow → structure VAE decoder → binary occupancy `(16,16,16)` → active indices `(L,3)` → fresh Gaussian noise `(1,L,8)` → SLAT flow (fixed coordinates) → SLAT mesh decoder → official FlexiCubes → OBJ.
 
-## 7. Next stages (not implemented)
+`outputs/0000/` etc. contain `structure_latent.npy`, `occupancy_probability.npy`, `occupancy.npy`, `coords.npy`, `slat.npy`, `sdf.npy`, and `mesh.obj`. Flexible decoding also saves `weights.npy` and `deform.npy`. Empty occupancy or empty isosurfaces are explicitly reported, not replaced by fabricated meshes. Change `--threshold` or seed only for diagnosis; poor occupancy/empty surfaces indicate insufficient model quality. `--output` changes the destination directory. Generation requires all four trained checkpoints; none are included.
 
-1. Frozen official DINOv2 ViT-S/14: 24 RGB images, 224x224; 16x16 patch tokens per view, feature size 384; bilinear sampling and view aggregation -> `(L,384)`.
-2. Official FlexiCubes sphere SDF check and ground-truth chair SDF. Fine lattice: 64^3 cells, 65^3 vertices. Decide SDF sign strategy after inspecting watertightness; do not silently treat open meshes as closed.
-3. Structured latent VAE: four Transformer encoder blocks, width 128, four heads, FFN 256, 8-dimensional latent per active voxel. Padding masks. Discuss mesh decoder upsampling before implementing; default FlexiCubes weights and zero vertex deformations initially.
-4. One-chair SLAT overfit, then multi-chair training.
-5. Structure VAE: `(B,1,16,16,16)` -> `(B,4,4,4,4)` -> logits; Dice + KL.
-6. Structure and SLAT rectified flow: `x_t=(1-t)*x_0+t*noise`, target `noise-x_0`, Euler integration from 1 to 0.
-7. Complete inference and intermediate exports.
+```
+mini_trellis/
+  preprocess.py           # Your original NPZ -> geometry and renders
+  extract_features.py     # Existing renders -> DINOv2 voxel features
+  compute_sdf.py          # Existing normalized geometry -> signed distances
+  dataset.py              # cached tensors and padded batches
+  models/
+    attention.py          # shared positional/time encoding + Transformer
+    structure_vae.py
+    structure_flow.py
+    slat_vae.py
+    slat_flow.py
+    mesh_decoder.py       # dense upsampling + official FlexiCubes adapter
+  flow_matching.py
+  train.py                # common minimal optimizer loop
+  train.py                # Shared trainer; choose architecture with --model
+  generate.py
+  diagnostics.py
+  requirements.txt
+  README.md
+  DESIGN.md
+  TESTING.md
+```
 
-Training scripts and model modules are outside the scope of this preprocessing stage. No pretrained models or third-party code are bundled.
-
-## References
-
-- [TRELLIS paper](https://arxiv.org/html/2412.01506)
-- [TRELLIS official voxelization](https://github.com/microsoft/TRELLIS/blob/main/dataset_toolkits/voxelize.py)
-- [DINOv2](https://github.com/facebookresearch/dinov2)
-- [FlexiCubes](https://github.com/nv-tlabs/FlexiCubes)
+References: [TRELLIS paper](https://arxiv.org/html/2412.01506), [official TRELLIS code](https://github.com/microsoft/TRELLIS), [DINOv2](https://github.com/facebookresearch/dinov2), [FlexiCubes](https://github.com/nv-tlabs/FlexiCubes).

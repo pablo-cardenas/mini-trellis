@@ -3,3 +3,6 @@ trimesh>=4.8,<5
 matplotlib>=3.7
 Pillow>=10
 moderngl>=5.10,<6
+open3d>=0.19
+torch>=2.2
+torchvision>=0.17

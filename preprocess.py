@@ -23,7 +23,7 @@ out vec4 color;
 void main() { color = vec4(0.55, 0.55, 0.55, 1.0); }
 '''
 
-for source in SOURCES[:5]:
+for source in SOURCES:
     with np.load(source, allow_pickle=False) as data:
         vertices = np.asarray(data['vertices'], dtype=np.float64)
         faces = np.asarray(data['faces'], dtype=np.int64)
